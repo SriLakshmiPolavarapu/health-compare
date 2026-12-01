@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Answer Comparison</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>AI answer comparison</h1>
+    <p class="note">Consumer questions about dementia and medication resistance, sent to free AI models. Answers are shown exactly as the models returned them. This is not medical advice.</p>
+  </header>
+
+  <div class="layout">
+    <nav aria-label="Questions">
+      <h2>Questions</h2>
+      <ol id="question-list"></ol>
+    </nav>
+
+    <main id="main" tabindex="-1">
+      <p class="empty">Loading...</p>
+    </main>
+  </div>
+
+  <script src="../results/results.js"></script>
+  <script src="flags.js"></script>
+  <script src="featured.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
