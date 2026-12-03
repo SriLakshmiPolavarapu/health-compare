@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AI Answer Comparison</title>
+  <title>AI Answer Comparison Chat</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,12 +14,26 @@
 
   <div class="layout">
     <nav aria-label="Questions">
-      <h2>Questions</h2>
+      <h2>Example questions</h2>
       <ol id="question-list"></ol>
     </nav>
 
-    <main id="main" tabindex="-1">
-      <p class="empty">Loading...</p>
+    <main id="main">
+      <div id="thread" aria-live="polite">
+        <div class="welcome">
+          <h2>Ask a health question</h2>
+          <p>Type a question below, or pick one of the 10 most common forum questions on the left. Each model answers separately and you see them side by side.</p>
+        </div>
+      </div>
+
+      <form id="composer" class="composer">
+        <p class="composer-note">Answers can be wrong. Do not type names or personal health details.</p>
+        <div class="composer-row">
+          <textarea id="question-input" rows="2" maxlength="1000" placeholder="Type your question..." aria-label="Your question"></textarea>
+          <button id="send" type="submit">Send</button>
+        </div>
+        <p id="composer-status" class="composer-status" role="status"></p>
+      </form>
     </main>
   </div>
 
