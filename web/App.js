@@ -4,16 +4,13 @@
 (function () {
   "use strict";
 
-  var results = Array.isArray(window.RESULTS) ? window.RESULTS : null;
-  var main = document.getElementById("main");
+  var results = Array.isArray(window.RESULTS) ? window.RESULTS : [];
+  var thread = document.getElementById("thread");
   var list = document.getElementById("question-list");
-
-  if (!results || results.length === 0) {
-    main.innerHTML =
-      '<p class="empty">No results found. Run <code>npm.cmd start</code> in the project folder, ' +
-      "then reload this page.</p>";
-    return;
-  }
+  var composer = document.getElementById("composer");
+  var input = document.getElementById("question-input");
+  var sendBtn = document.getElementById("send");
+  var status = document.getElementById("composer-status");
 
   // ---------- small, safe markdown renderer ----------
   // All text is escaped first, so nothing a model writes can run as HTML or script.
@@ -181,7 +178,7 @@
   });
 
   var PROVIDER_NAMES = {
-    groq: "Groq", openrouter: "OpenRouter", gemini: "Gemini",
+    groq: "Groq", openrouter: "OpenRouter", openrouter2: "OpenRouter (2nd model)", gemini: "Gemini",
     claude: "Claude", openai: "OpenAI", cerebras: "Cerebras"
   };
 
@@ -285,15 +282,17 @@
     head.innerHTML =
       "<h3>" + esc(label.provider) + "</h3>" +
       '<div class="model">' + esc(label.model) + "</div>" +
-      (result ? '<div class="stats">Answered in ' + esc(seconds(result.latencyMs)) + "</div>" : "");
+      (result && result !== "pending" ? '<div class="stats">Answered in ' + esc(seconds(result.latencyMs)) + "</div>" : "");
     el.appendChild(head);
 
-    var badges = badgesFor(result, modelName);
+    var badges = badgesFor(result === "pending" ? null : result, modelName);
     if (badges.childNodes.length > 0) el.appendChild(badges);
 
     var body = document.createElement("div");
     body.className = "body";
-    if (!result) {
+    if (result === "pending") {
+      body.innerHTML = '<p class="pending">Waiting for this model. Slow models can take a few minutes...</p>';
+    } else if (!result) {
       body.innerHTML = '<p class="empty">No answer saved for this model.</p>';
     } else if (result.error || result.answer == null) {
       body.innerHTML = '<div class="error">This model did not answer: ' + esc(result.error || "no answer") + "</div>";
@@ -308,7 +307,7 @@
 
   var featured = window.FEATURED && window.FEATURED.questionId ? window.FEATURED : null;
 
-  function featuredSummary() {
+  function featuredSummary(modelList) {
     var f = featured;
     var box = document.createElement("section");
     box.className = "featured";
@@ -324,11 +323,11 @@
 
     if (Array.isArray(f.compare) && f.compare.length) {
       var t = '<div class="table-wrap"><table class="compare"><thead><tr><th></th>';
-      models.forEach(function (m) { t += "<th>" + esc(modelLabel(m).provider) + "</th>"; });
+      modelList.forEach(function (m) { t += "<th>" + esc(modelLabel(m).provider) + "</th>"; });
       t += "</tr></thead><tbody>";
       f.compare.forEach(function (row) {
         t += "<tr><th scope=\"row\">" + esc(row.label) + "</th>";
-        models.forEach(function (m) {
+        modelList.forEach(function (m) {
           var text = row.quotes && row.quotes[providerId(m)];
           t += "<td>" + (text ? "&ldquo;" + esc(text) + "&rdquo;" : '<span class="empty">no quote</span>') + "</td>";
         });
@@ -365,78 +364,218 @@
     return box;
   }
 
-  function show(id) {
-    var q = questions.filter(function (x) { return x.id === id; })[0] || questions[0];
+  // ---------- chat thread ----------
 
-    Array.prototype.forEach.call(list.querySelectorAll("button"), function (b) {
-      b.setAttribute("aria-current", b.getAttribute("data-id") === q.id ? "true" : "false");
-    });
+  var liveCount = 0;
+  var onServer = location.protocol !== "file:";
+  var asking = false;
 
-    main.innerHTML = "";
-    var wrap = document.createElement("div");
-    wrap.className = "question";
+  function scrollToEnd() {
+    window.scrollTo(0, document.body.scrollHeight);
+  }
 
-    var title = document.createElement("h2");
-    title.textContent = q.text || q.id;
-    wrap.appendChild(title);
-
-    var meta = document.createElement("p");
-    meta.className = "meta";
-    meta.appendChild(document.createTextNode(q.id.toUpperCase()));
-    if (/^https?:\/\//i.test(q.source)) {
-      meta.appendChild(document.createTextNode(" · Source: "));
+  function addUserBubble(text, sourceUrl) {
+    var el = document.createElement("div");
+    el.className = "bubble user";
+    var p = document.createElement("p");
+    p.textContent = text;
+    el.appendChild(p);
+    if (/^https?:\/\//i.test(sourceUrl || "")) {
+      var m = document.createElement("div");
+      m.className = "bubble-meta";
+      m.appendChild(document.createTextNode("Real forum question. Source: "));
       var a = document.createElement("a");
-      a.href = q.source;
+      a.href = sourceUrl;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
-      a.textContent = q.source.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
-      meta.appendChild(a);
+      a.textContent = sourceUrl.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
+      m.appendChild(a);
+      el.appendChild(m);
     }
-    wrap.appendChild(meta);
+    thread.appendChild(el);
+  }
 
-    var isFeatured = featured && q.id === featured.questionId;
-    if (isFeatured) {
-      wrap.appendChild(featuredSummary());
-      var fullHeading = document.createElement("h3");
-      fullHeading.className = "section-heading";
-      fullHeading.textContent = "Full answers";
-      wrap.appendChild(fullHeading);
-    }
+  function addReplyBlock() {
+    var el = document.createElement("div");
+    el.className = "reply";
+    thread.appendChild(el);
+    return el;
+  }
 
+  function fillColumns(block, modelList, getResult, questionId) {
     var cols = document.createElement("div");
     cols.className = "columns";
-    models.forEach(function (m) {
-      var r = results.filter(function (x) { return x.questionId === q.id && x.model === m; })[0];
+    modelList.forEach(function (m) {
+      var r = getResult(m);
+      if (r && r !== "pending") r.questionId = questionId;
       cols.appendChild(card(r, m));
     });
-    wrap.appendChild(cols);
-    main.appendChild(wrap);
-
-    if (location.hash !== "#" + q.id) history.replaceState(null, "", "#" + q.id);
+    block.appendChild(cols);
+    return cols;
   }
 
-  if (featured && questions.some(function (q) { return q.id === featured.questionId; })) {
-    var fli = document.createElement("li");
-    var fb = document.createElement("button");
-    fb.type = "button";
-    fb.className = "featured-link";
-    fb.setAttribute("data-id", "featured");
-    fb.innerHTML = '<span class="qid">Featured example</span><span class="qtext">' + esc(featured.title || "") + "</span>";
-    fb.addEventListener("click", function () { show(featured.questionId); window.scrollTo(0, 0); });
-    fli.appendChild(fb);
-    list.appendChild(fli);
+  // A saved example: no API call, answers come from results/results.js.
+  function showExample(id) {
+    var q = questions.filter(function (x) { return x.id === id; })[0];
+    if (!q) return;
+    markCurrent(id);
+    addUserBubble(q.text, q.source);
+    var block = addReplyBlock();
+
+    if (featured && q.id === featured.questionId) {
+      block.appendChild(featuredSummary(models));
+      var h = document.createElement("h3");
+      h.className = "section-heading";
+      h.textContent = "Full answers";
+      block.appendChild(h);
+    }
+    fillColumns(block, models, function (m) {
+      return results.filter(function (x) { return x.questionId === q.id && x.model === m; })[0];
+    }, q.id);
+
+    var tag = document.createElement("p");
+    tag.className = "saved-note";
+    tag.textContent = "Saved answers from an earlier run.";
+    block.appendChild(tag);
+    scrollToEnd();
   }
 
-  questions.forEach(function (q) {
+  // A typed question: asks every model through the local server.
+  function askLive(text) {
+    var id = "live-" + (++liveCount);
+    markCurrent(null);
+    addUserBubble(text, "");
+    var block = addReplyBlock();
+    setBusy(true, "Asking the models. This can take a few minutes.");
+
+    fetch("/api/models").then(function (r) { return r.json(); }).then(function (info) {
+      var names = Array.isArray(info.models) ? info.models : [];
+      var cols = fillColumns(block, names, function () { return "pending"; }, id);
+      scrollToEnd();
+      return fetch("/api/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: text })
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (!r.ok) throw new Error(data && data.error ? data.error : "The server returned an error.");
+          return data;
+        });
+      }).then(function (data) {
+        cols.remove();
+        fillColumns(block, names, function (m) {
+          return (data.results || []).filter(function (x) { return x.model === m; })[0];
+        }, id);
+        var tag = document.createElement("p");
+        tag.className = "saved-note";
+        tag.textContent = "Live answers. Not saved: they disappear when you reload the page.";
+        block.appendChild(tag);
+      });
+    }).catch(function (err) {
+      var e = document.createElement("div");
+      e.className = "error";
+      e.textContent = "Could not get answers: " + (err && err.message ? err.message : "unknown error");
+      block.innerHTML = "";
+      block.appendChild(e);
+    }).then(function () {
+      setBusy(false, "");
+      scrollToEnd();
+    });
+  }
+
+  function setBusy(on, message) {
+    asking = on;
+    sendBtn.disabled = on || !onServer;
+    status.textContent = message || "";
+  }
+
+  function markCurrent(id) {
+    Array.prototype.forEach.call(list.querySelectorAll("button"), function (b) {
+      b.setAttribute("aria-current", id && b.getAttribute("data-id") === id ? "true" : "false");
+    });
+  }
+
+  // ---------- composer ----------
+
+  function submit() {
+    var text = input.value.trim();
+    if (!text || asking || !onServer) return;
+    input.value = "";
+    askLive(text);
+  }
+
+  composer.addEventListener("submit", function (e) {
+    e.preventDefault();
+    submit();
+  });
+
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submit();
+    }
+  });
+
+  if (!onServer) {
+    sendBtn.disabled = true;
+    input.disabled = true;
+    input.placeholder = "Typing questions needs the server";
+    status.textContent = "To ask your own questions, run npm.cmd run web and open http://localhost:3000. Saved examples still work here.";
+  }
+
+  // ---------- example list ----------
+
+  function addNavButton(id, qid, text, onClick) {
     var li = document.createElement("li");
     var b = document.createElement("button");
     b.type = "button";
-    b.setAttribute("data-id", q.id);
-    b.innerHTML = '<span class="qid">' + esc(q.id.toUpperCase()) + '</span><span class="qtext">' + esc(q.text) + "</span>";
-    b.addEventListener("click", function () { show(q.id); window.scrollTo(0, 0); });
+    b.setAttribute("data-id", id);
+    b.innerHTML = '<span class="qid">' + esc(qid) + '</span><span class="qtext">' + esc(text) + "</span>";
+    b.addEventListener("click", onClick);
     li.appendChild(b);
     list.appendChild(li);
+    return b;
+  }
+
+  function openExample(id) {
+    if (asking) return;
+    thread.innerHTML = "";
+    showExample(id);
+    history.replaceState(null, "", "#" + id);
+  }
+
+  function openChat() {
+    if (asking) return;
+    thread.innerHTML = "";
+    var w = document.createElement("div");
+    w.className = "welcome";
+    w.innerHTML = "<h2>Ask a health question</h2>" +
+      "<p>Type a question below. Each model answers separately and you see the answers side by side. " +
+      "You can also pick one of the most common forum questions on the left.</p>";
+    thread.appendChild(w);
+    markCurrent("chat");
+    history.replaceState(null, "", "#chat");
+    window.scrollTo(0, 0);
+    input.focus();
+  }
+
+  addNavButton("chat", "Chat", "Ask your own question", openChat).className = "featured-link";
+
+  questions.forEach(function (q) {
+    addNavButton(q.id, q.id.toUpperCase(), q.text, function () { openExample(q.id); });
   });
 
-  show(location.hash.replace("#", "") || questions[0].id);
+  if (questions.length === 0) {
+    var none = document.createElement("li");
+    none.className = "empty";
+    none.textContent = "No saved examples. Run npm.cmd start to create them.";
+    list.appendChild(none);
+  }
+
+  var startId = location.hash.replace("#", "");
+  if (startId && questions.some(function (q) { return q.id === startId; })) {
+    showExample(startId);
+  } else {
+    openChat();
+  }
 })();
