@@ -6,6 +6,7 @@
   "scripts": {
     "start": "tsx --env-file=.env run.ts",
     "check": "tsx --env-file=.env check.ts",
+    "web": "tsx --env-file=.env server.ts",
     "test": "tsx --test validate.test.ts"
   },
   "devDependencies": {
