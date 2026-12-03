@@ -1,0 +1,207 @@
+// Small local server for the chat page.
+// It keeps API keys on this computer, sends a typed question to every model, and returns the answers.
+// Start it with: npm.cmd run web   then open http://localhost:3000
+
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFile } from "node:fs/promises";
+import { extname, join, normalize, resolve, sep } from "node:path";
+import { providersFromEnv, providerReport, type ModelProvider } from "./providers.ts";
+
+const PORT = Number(process.env.PORT) || 3000;
+const ROOT = resolve(".");
+/** Only these folders are served to the browser. Nothing else, so .env can never be read. */
+const PUBLIC_DIRS = ["web", "results"];
+const MAX_QUESTION_CHARS = 1000;
+const MAX_BODY_BYTES = 10_000;
+/** Give up on one model after this long, so one slow model cannot block the page forever. */
+const MODEL_DEADLINE_MS = 4 * 60_000;
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+};
+
+interface ApiResult {
+  model: string;
+  answer: string | null;
+  finishReason: string | null;
+  truncated: boolean;
+  error: string | null;
+  latencyMs: number;
+}
+
+const providers: ModelProvider[] = providersFromEnv();
+let busy = false;
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+function sendText(res: ServerResponse, status: number, text: string): void {
+  res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end(text);
+}
+
+async function serveStatic(rawPath: string, res: ServerResponse): Promise<void> {
+  if (rawPath === "/") {
+    res.writeHead(302, { Location: "/web/index.html" });
+    res.end();
+    return;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    sendText(res, 400, "Bad request");
+    return;
+  }
+  const full = resolve(join(ROOT, normalize(decoded)));
+  const allowed = PUBLIC_DIRS.some((dir) => full.startsWith(join(ROOT, dir) + sep));
+  const type = CONTENT_TYPES[extname(full).toLowerCase()];
+  if (!allowed || !type) {
+    sendText(res, 404, "Not found");
+    return;
+  }
+  try {
+    const data = await readFile(full);
+    res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" });
+    res.end(data);
+  } catch {
+    sendText(res, 404, "Not found");
+  }
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolveBody, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("Request too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolveBody(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+async function askModel(provider: ModelProvider, question: string): Promise<ApiResult> {
+  const start = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("took too long (over 4 minutes)")), MODEL_DEADLINE_MS);
+  });
+  try {
+    const a = await Promise.race([provider.ask(question), deadline]);
+    return {
+      model: provider.name,
+      answer: a.text,
+      finishReason: a.finishReason,
+      truncated: a.truncated,
+      error: null,
+      latencyMs: Date.now() - start,
+    };
+  } catch (err) {
+    return {
+      model: provider.name,
+      answer: null,
+      finishReason: null,
+      truncated: false,
+      error: err instanceof Error ? err.message : String(err),
+      latencyMs: Date.now() - start,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isLocalHost(host: string | undefined): boolean {
+  return /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host ?? "");
+}
+
+async function handleAsk(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  // A browser page on another website cannot send this content type without permission.
+  if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+    sendJson(res, 415, { error: "Send JSON." });
+    return;
+  }
+  let question: unknown;
+  try {
+    question = (JSON.parse(await readBody(req)) as { question?: unknown }).question;
+  } catch {
+    sendJson(res, 400, { error: "Could not read the request." });
+    return;
+  }
+  if (typeof question !== "string" || question.trim().length === 0) {
+    sendJson(res, 400, { error: "Type a question first." });
+    return;
+  }
+  const text = question.trim();
+  if (text.length > MAX_QUESTION_CHARS) {
+    sendJson(res, 400, { error: `Keep the question under ${MAX_QUESTION_CHARS} characters.` });
+    return;
+  }
+  if (providers.length === 0) {
+    sendJson(res, 503, { error: "No models are switched on. Add an API key to .env and restart the server." });
+    return;
+  }
+  if (busy) {
+    sendJson(res, 409, { error: "Still answering the previous question. Wait for it to finish." });
+    return;
+  }
+
+  busy = true;
+  try {
+    const results = await Promise.all(providers.map((p) => askModel(p, text)));
+    sendJson(res, 200, { results });
+  } finally {
+    busy = false;
+  }
+}
+
+const server = createServer(async (req, res) => {
+  try {
+    if (!isLocalHost(req.headers.host)) {
+      sendText(res, 403, "Forbidden");
+      return;
+    }
+    const path = (req.url ?? "/").split("?")[0];
+
+    if (req.method === "GET" && path === "/api/models") {
+      sendJson(res, 200, { models: providers.map((p) => p.name) });
+    } else if (req.method === "POST" && path === "/api/ask") {
+      await handleAsk(req, res);
+    } else if (req.method === "GET" || req.method === "HEAD") {
+      await serveStatic(path, res);
+    } else {
+      sendText(res, 405, "Method not allowed");
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : err);
+    if (!res.headersSent) sendJson(res, 500, { error: "Something went wrong on the server." });
+  }
+});
+
+server.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`Port ${PORT} is already in use. Close the other server, or set PORT=3001 in .env.`);
+  } else {
+    console.error(err.message);
+  }
+  process.exit(1);
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(providerReport(process.env).join("\n"));
+  console.log("");
+  console.log(`Chat page: http://localhost:${PORT}`);
+  console.log("Press Ctrl+C to stop.");
+});
