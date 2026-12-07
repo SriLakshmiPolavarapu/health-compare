@@ -134,8 +134,11 @@ async function handleAsk(req: IncomingMessage, res: ServerResponse): Promise<voi
     return;
   }
   let question: unknown;
+  let wanted: unknown;
   try {
-    question = (JSON.parse(await readBody(req)) as { question?: unknown }).question;
+    const body = JSON.parse(await readBody(req)) as { question?: unknown; models?: unknown };
+    question = body.question;
+    wanted = body.models;
   } catch {
     sendJson(res, 400, { error: "Could not read the request." });
     return;
@@ -153,6 +156,19 @@ async function handleAsk(req: IncomingMessage, res: ServerResponse): Promise<voi
     sendJson(res, 503, { error: "No models are switched on. Add an API key to .env and restart the server." });
     return;
   }
+  // The page sends the models the person ticked. No list means ask all of them.
+  let chosen = providers;
+  if (wanted !== undefined) {
+    if (!Array.isArray(wanted) || !wanted.every((m) => typeof m === "string")) {
+      sendJson(res, 400, { error: "Pick the models to ask." });
+      return;
+    }
+    chosen = providers.filter((p) => (wanted as string[]).includes(p.name));
+    if (chosen.length === 0) {
+      sendJson(res, 400, { error: "None of the selected models are switched on." });
+      return;
+    }
+  }
   if (busy) {
     sendJson(res, 409, { error: "Still answering the previous question. Wait for it to finish." });
     return;
@@ -160,7 +176,7 @@ async function handleAsk(req: IncomingMessage, res: ServerResponse): Promise<voi
 
   busy = true;
   try {
-    const results = await Promise.all(providers.map((p) => askModel(p, text)));
+    const results = await Promise.all(chosen.map((p) => askModel(p, text)));
     sendJson(res, 200, { results });
   } finally {
     busy = false;
