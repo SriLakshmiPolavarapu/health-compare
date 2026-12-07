@@ -364,14 +364,77 @@
     return box;
   }
 
+  // ---------- model picker ----------
+  // Ticked models are the only ones asked and shown. At least one must stay ticked.
+
+  var picker = document.getElementById("model-picker");
+  var serverModels = null;      // models the server can ask right now (null until known)
+  var available = models.slice();
+  var selected = {};
+  available.forEach(function (m) { selected[m] = true; });
+  var view = { kind: "chat", id: "" };
+  var liveAsked = false;
+
+  function selectedModels() {
+    return available.filter(function (m) { return selected[m]; });
+  }
+
+  function renderPicker() {
+    picker.innerHTML = "";
+    var legend = document.createElement("legend");
+    legend.textContent = "Models:";
+    picker.appendChild(legend);
+    available.forEach(function (m) {
+      var label = document.createElement("label");
+      var box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = !!selected[m];
+      box.addEventListener("change", function () {
+        selected[m] = box.checked;
+        if (selectedModels().length === 0) {
+          selected[m] = true;
+          box.checked = true;
+          status.textContent = "Keep at least one model selected.";
+          return;
+        }
+        status.textContent = "";
+        if (view.kind === "example" && !liveAsked && !asking) renderExample(view.id);
+      });
+      var parts = modelLabel(m);
+      label.appendChild(box);
+      label.appendChild(document.createTextNode(parts.provider));
+      if (parts.model) {
+        var v = document.createElement("span");
+        v.className = "model-version";
+        v.textContent = parts.model;
+        label.appendChild(v);
+      }
+      picker.appendChild(label);
+    });
+  }
+
+  function loadServerModels() {
+    if (!onServer) return;
+    fetch("/api/models").then(function (r) { return r.json(); }).then(function (info) {
+      serverModels = Array.isArray(info.models) ? info.models : [];
+      serverModels.forEach(function (m) {
+        if (available.indexOf(m) === -1) { available.push(m); selected[m] = true; }
+      });
+      renderPicker();
+    }).catch(function () {
+      status.textContent = "Could not reach the server. Is npm.cmd run web still running?";
+    });
+  }
+
   // ---------- chat thread ----------
 
   var liveCount = 0;
   var onServer = location.protocol !== "file:";
   var asking = false;
 
-  function scrollToEnd() {
-    window.scrollTo(0, document.body.scrollHeight);
+  function scrollToLatestQuestion() {
+    var bubbles = thread.querySelectorAll(".bubble.user");
+    if (bubbles.length) bubbles[bubbles.length - 1].scrollIntoView({ block: "start" });
   }
 
   function addUserBubble(text, sourceUrl) {
@@ -423,13 +486,13 @@
     var block = addReplyBlock();
 
     if (featured && q.id === featured.questionId) {
-      block.appendChild(featuredSummary(models));
+      block.appendChild(featuredSummary(selectedModels()));
       var h = document.createElement("h3");
       h.className = "section-heading";
       h.textContent = "Full answers";
       block.appendChild(h);
     }
-    fillColumns(block, models, function (m) {
+    fillColumns(block, selectedModels(), function (m) {
       return results.filter(function (x) { return x.questionId === q.id && x.model === m; })[0];
     }, q.id);
 
@@ -437,7 +500,7 @@
     tag.className = "saved-note";
     tag.textContent = "Saved answers from an earlier run.";
     block.appendChild(tag);
-    scrollToEnd();
+    window.scrollTo(0, 0);
   }
 
   // A typed question: asks every model through the local server.
@@ -448,14 +511,18 @@
     var block = addReplyBlock();
     setBusy(true, "Asking the models. This can take a few minutes.");
 
-    fetch("/api/models").then(function (r) { return r.json(); }).then(function (info) {
-      var names = Array.isArray(info.models) ? info.models : [];
+    liveAsked = true;
+    var names = selectedModels().filter(function (m) {
+      return serverModels === null || serverModels.indexOf(m) !== -1;
+    });
+    Promise.resolve().then(function () {
+      if (names.length === 0) throw new Error("None of the selected models are switched on. Pick another model.");
       var cols = fillColumns(block, names, function () { return "pending"; }, id);
-      scrollToEnd();
+      scrollToLatestQuestion();
       return fetch("/api/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: text })
+        body: JSON.stringify({ question: text, models: names })
       }).then(function (r) {
         return r.json().then(function (data) {
           if (!r.ok) throw new Error(data && data.error ? data.error : "The server returned an error.");
@@ -479,7 +546,7 @@
       block.appendChild(e);
     }).then(function () {
       setBusy(false, "");
-      scrollToEnd();
+      scrollToLatestQuestion();
     });
   }
 
@@ -537,15 +604,23 @@
     return b;
   }
 
-  function openExample(id) {
-    if (asking) return;
+  function renderExample(id) {
     thread.innerHTML = "";
     showExample(id);
+  }
+
+  function openExample(id) {
+    if (asking) return;
+    view = { kind: "example", id: id };
+    liveAsked = false;
+    renderExample(id);
     history.replaceState(null, "", "#" + id);
   }
 
   function openChat() {
     if (asking) return;
+    view = { kind: "chat", id: "" };
+    liveAsked = false;
     thread.innerHTML = "";
     var w = document.createElement("div");
     w.className = "welcome";
@@ -573,7 +648,10 @@
   }
 
   var startId = location.hash.replace("#", "");
+  renderPicker();
+  loadServerModels();
   if (startId && questions.some(function (q) { return q.id === startId; })) {
+    view = { kind: "example", id: startId };
     showExample(startId);
   } else {
     openChat();
