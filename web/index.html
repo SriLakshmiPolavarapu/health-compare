@@ -3,12 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AI Answer Comparison Chat</title>
+  <title>Ask AI: Dementia Care Questions</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="top">
-    <h1>Ask AI : Dementia Care Questions</h1>
+    <h1>Ask AI: Dementia Care Questions</h1>
+    <p class="note">Consumer questions about dementia and medication resistance, sent to free AI models. Answers are shown exactly as the models returned them. This is not medical advice.</p>
   </header>
 
   <div class="layout">
@@ -23,6 +24,7 @@
 
       <form id="composer" class="composer">
         <p class="composer-note">Answers can be wrong. Do not type names or personal health details.</p>
+        <fieldset id="model-picker" class="model-picker"></fieldset>
         <div class="composer-row">
           <textarea id="question-input" rows="2" maxlength="1000" placeholder="Type your question..." aria-label="Your question"></textarea>
           <button id="send" type="submit">Send</button>
