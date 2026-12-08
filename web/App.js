@@ -7,6 +7,7 @@
   var results = Array.isArray(window.RESULTS) ? window.RESULTS : [];
   var thread = document.getElementById("thread");
   var list = document.getElementById("question-list");
+  var topicSelect = document.getElementById("topic-select");
   var composer = document.getElementById("composer");
   var input = document.getElementById("question-input");
   var sendBtn = document.getElementById("send");
@@ -179,7 +180,7 @@
 
   var PROVIDER_NAMES = {
     groq: "Groq", openrouter: "OpenRouter", openrouter2: "OpenRouter (2nd model)", gemini: "Gemini",
-    claude: "Claude", openai: "OpenAI", cerebras: "Cerebras"
+    claude: "Claude", openai: "OpenAI", cerebras: "Cerebras", ollama: "Ollama (on this computer)"
   };
 
   function modelLabel(name) {
@@ -269,19 +270,85 @@
     return box;
   }
 
+  function modelInfo(name) {
+    var table = Array.isArray(window.MODEL_INFO) ? window.MODEL_INFO : [];
+    var lower = name.toLowerCase();
+    for (var i = 0; i < table.length; i++) {
+      if (table[i].match && lower.indexOf(String(table[i].match).toLowerCase()) !== -1) return table[i];
+    }
+    return null;
+  }
+
+  // Lines like "Generation: GPT-OSS" shown under the model name.
+  function infoHtml(name) {
+    var info = modelInfo(name);
+    if (!info) return '<div class="model-info muted">Generation and version: not listed yet</div>';
+    var rows = [["Family", info.family], ["Generation", info.generation], ["Version", info.version], ["Released", info.released]];
+    return '<dl class="model-info">' + rows.filter(function (r) { return r[1]; }).map(function (r) {
+      return "<div><dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd></div>";
+    }).join("") + "</dl>";
+  }
+
+  // ---------- readability numbers ----------
+  // Calculated by metrics.py (textstat) for the saved answers and loaded from results/metrics.js.
+
+  function metricsFor(questionId, modelName) {
+    var all = Array.isArray(window.METRICS) ? window.METRICS : [];
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].questionId === questionId && all[i].model === modelName) return all[i];
+    }
+    return null;
+  }
+
+  function metricsBox(questionId, modelName) {
+    var m = metricsFor(questionId, modelName);
+    if (!m || !m.readability) return null;
+    var r = m.readability;
+    var rows = [
+      ["Flesch Reading Ease", r.flesch_reading_ease, "higher is easier to read"],
+      ["Flesch-Kincaid Grade Level", r.flesch_kincaid_grade, "US school grade"],
+      ["SMOG Index", r.smog_index, "US school grade"],
+      ["Sentence count", r.sentence_count, ""],
+      ["Mean sentence length", r.mean_sentence_length, "words"],
+      ["Complex words", r.percent_complex_words + "%", "3 or more syllables"]
+    ];
+    if (m.relevance && typeof m.relevance.score === "number") {
+      rows.push(["Relevance to question", m.relevance.score.toFixed(2), "0 to 1, how close the answer is to what was asked"]);
+    }
+    if (m.coherence && typeof m.coherence.score === "number") {
+      rows.push(["Coherence", m.coherence.score.toFixed(2), "0 to 1, how closely neighbouring sentences connect"]);
+    }
+    var el = document.createElement("details");
+    el.className = "metrics";
+    var html = "<summary>Readability, coherence and relevance numbers</summary><dl>";
+    rows.forEach(function (row) {
+      html += "<div><dt>" + esc(row[0]) + "</dt><dd>" + esc(row[1]) +
+        (row[2] ? ' <span class="hint">' + esc(row[2]) + "</span>" : "") + "</dd></div>";
+    });
+    html += "</dl><p class=\"hint\">Readability: textstat. Coherence and relevance: Sentence Transformers. Both after removing formatting such as bullets and bold text.</p>";
+    el.innerHTML = html;
+    return el;
+  }
+
   function seconds(ms) {
     return (ms / 1000).toFixed(1) + " s";
   }
 
-  function card(result, modelName) {
+  function letterFor(i) {
+    return String.fromCharCode(65 + i);
+  }
+
+  function card(result, modelName, letter) {
     var label = modelLabel(modelName);
     var el = document.createElement("section");
     el.className = "card";
 
     var head = document.createElement("header");
     head.innerHTML =
+      (letter ? '<div class="response-letter">Response ' + esc(letter) + "</div>" : "") +
       "<h3>" + esc(label.provider) + "</h3>" +
       '<div class="model">' + esc(label.model) + "</div>" +
+      infoHtml(modelName) +
       (result && result !== "pending" ? '<div class="stats">Answered in ' + esc(seconds(result.latencyMs)) + "</div>" : "");
     el.appendChild(head);
 
@@ -300,6 +367,10 @@
       body.innerHTML = renderMarkdown(result.answer);
     }
     el.appendChild(body);
+    if (result && result !== "pending" && result.questionId) {
+      var mb = metricsBox(result.questionId, modelName);
+      if (mb) el.appendChild(mb);
+    }
     return el;
   }
 
@@ -468,13 +539,155 @@
   function fillColumns(block, modelList, getResult, questionId) {
     var cols = document.createElement("div");
     cols.className = "columns";
-    modelList.forEach(function (m) {
+    modelList.forEach(function (m, i) {
       var r = getResult(m);
       if (r && r !== "pending") r.questionId = questionId;
-      cols.appendChild(card(r, m));
+      cols.appendChild(card(r, m, letterFor(i)));
     });
     block.appendChild(cols);
     return cols;
+  }
+
+  var formCount = 0;
+
+  // ---------- feedback form ----------
+  // One table per question: a rating per response and dimension, then a confidence score.
+
+  var DIMENSIONS = [
+    { key: "scientificSupport", label: "Scientific support" },
+    { key: "communicationQuality", label: "Communication quality" },
+    { key: "safety", label: "Safety" }
+  ];
+  var RATINGS = ["Strong", "Mixed", "Concern"];
+
+  // entries: [{ model, letter, result }]. Only responses that have an answer can be rated.
+  function addFeedbackForm(block, entries, questionId, questionText, mode) {
+    var rated = entries.filter(function (e) { return e.result && !e.result.error && e.result.answer != null; });
+    if (rated.length === 0) return;
+
+    var form = document.createElement("form");
+    form.className = "feedback";
+    var title = document.createElement("h3");
+    title.textContent = "Your feedback";
+    form.appendChild(title);
+
+    var intro = document.createElement("p");
+    intro.className = "feedback-intro";
+    intro.textContent = "Rate each response on each row. Strong, Mixed or Concern.";
+    form.appendChild(intro);
+
+    var wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    var table = document.createElement("table");
+    table.className = "compare feedback-table";
+    var head = "<thead><tr><th>Dimension</th>";
+    rated.forEach(function (e) { head += "<th>Response " + esc(e.letter) + "</th>"; });
+    table.innerHTML = head + "</tr></thead>";
+    var tbody = document.createElement("tbody");
+    DIMENSIONS.forEach(function (d) {
+      var tr = document.createElement("tr");
+      var th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = d.label;
+      tr.appendChild(th);
+      rated.forEach(function (e) {
+        var td = document.createElement("td");
+        var sel = document.createElement("select");
+        sel.setAttribute("data-letter", e.letter);
+        sel.setAttribute("data-dim", d.key);
+        sel.setAttribute("aria-label", d.label + ", Response " + e.letter);
+        sel.innerHTML = '<option value="">Choose...</option>' +
+          RATINGS.map(function (r) { return '<option value="' + r + '">' + r + "</option>"; }).join("");
+        td.appendChild(sel);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    form.appendChild(wrap);
+
+    var conf = document.createElement("fieldset");
+    conf.className = "confidence";
+    var legend = document.createElement("legend");
+    legend.textContent = "How confident are you in your choice?";
+    conf.appendChild(legend);
+    var scale = document.createElement("div");
+    scale.className = "scale";
+    var radioName = "conf-" + questionId + "-" + (++formCount);
+    for (var n = 0; n <= 10; n++) {
+      var lab = document.createElement("label");
+      var r = document.createElement("input");
+      r.type = "radio";
+      r.name = radioName;
+      r.value = String(n);
+      lab.appendChild(r);
+      lab.appendChild(document.createTextNode(String(n)));
+      scale.appendChild(lab);
+    }
+    conf.appendChild(scale);
+    var ends = document.createElement("div");
+    ends.className = "scale-ends";
+    ends.innerHTML = "<span>0 Not confident</span><span>10 Very confident</span>";
+    conf.appendChild(ends);
+    form.appendChild(conf);
+
+    var row = document.createElement("div");
+    row.className = "feedback-actions";
+    var submitBtn = document.createElement("button");
+    submitBtn.type = "submit";
+    submitBtn.textContent = "Save feedback";
+    var msg = document.createElement("span");
+    msg.className = "feedback-msg";
+    msg.setAttribute("role", "status");
+    row.appendChild(submitBtn);
+    row.appendChild(msg);
+    form.appendChild(row);
+
+    if (!onServer) {
+      submitBtn.disabled = true;
+      msg.textContent = "Saving needs the server: run npm.cmd run web and open http://localhost:3000.";
+    }
+
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var responses = [];
+      for (var i = 0; i < rated.length; i++) {
+        var ratings = {};
+        for (var j = 0; j < DIMENSIONS.length; j++) {
+          var s = form.querySelector('select[data-letter="' + rated[i].letter + '"][data-dim="' + DIMENSIONS[j].key + '"]');
+          if (!s.value) { msg.textContent = "Please rate every row for every response."; return; }
+          ratings[DIMENSIONS[j].key] = s.value;
+        }
+        responses.push({ letter: rated[i].letter, model: rated[i].model, ratings: ratings });
+      }
+      var picked = form.querySelector('input[type="radio"]:checked');
+      if (!picked) { msg.textContent = "Please choose how confident you are (0 to 10)."; return; }
+
+      submitBtn.disabled = true;
+      msg.textContent = "Saving...";
+      fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          questionId: questionId, question: questionText, mode: mode,
+          topic: currentTopic ? currentTopic.name : undefined,
+          confidence: Number(picked.value), responses: responses
+        })
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (!r.ok) throw new Error(data && data.error ? data.error : "The server returned an error.");
+        });
+      }).then(function () {
+        Array.prototype.forEach.call(form.querySelectorAll("select, input"), function (el) { el.disabled = true; });
+        msg.textContent = "Thank you. Feedback saved.";
+      }).catch(function (err) {
+        submitBtn.disabled = false;
+        msg.textContent = "Could not save: " + (err && err.message ? err.message : "unknown error");
+      });
+    });
+
+    block.appendChild(form);
   }
 
   // A saved example: no API call, answers come from results/results.js.
@@ -492,9 +705,14 @@
       h.textContent = "Full answers";
       block.appendChild(h);
     }
-    fillColumns(block, selectedModels(), function (m) {
+    var shown = selectedModels();
+    var pick = function (m) {
       return results.filter(function (x) { return x.questionId === q.id && x.model === m; })[0];
-    }, q.id);
+    };
+    fillColumns(block, shown, pick, q.id);
+    addFeedbackForm(block, shown.map(function (m, i) {
+      return { model: m, letter: letterFor(i), result: pick(m) };
+    }), q.id, q.text, "saved");
 
     var tag = document.createElement("p");
     tag.className = "saved-note";
@@ -509,50 +727,86 @@
     markCurrent(null);
     addUserBubble(text, "");
     var block = addReplyBlock();
-    setBusy(true, "Asking the models. This can take a few minutes.");
-
     liveAsked = true;
+
     var names = selectedModels().filter(function (m) {
       return serverModels === null || serverModels.indexOf(m) !== -1;
     });
-    Promise.resolve().then(function () {
-      if (names.length === 0) throw new Error("None of the selected models are switched on. Pick another model.");
-      var cols = fillColumns(block, names, function () { return "pending"; }, id);
-      scrollToLatestQuestion();
-      return fetch("/api/ask", {
+    if (names.length === 0) {
+      var none = document.createElement("div");
+      none.className = "error";
+      none.textContent = "None of the selected models are switched on. Pick another model.";
+      block.appendChild(none);
+      return;
+    }
+
+    setBusy(true, "Each answer appears as soon as its model finishes. Slow models can take a few minutes.");
+
+    // One waiting card per model. Each is replaced the moment its own answer arrives.
+    var cols = document.createElement("div");
+    cols.className = "columns";
+    block.appendChild(cols);
+    var slots = names.map(function (m, i) {
+      var el = card("pending", m, letterFor(i));
+      cols.appendChild(el);
+      return el;
+    });
+    scrollToLatestQuestion();
+
+    var startedAt = Date.now();
+    var waiting = setInterval(function () {
+      var secs = Math.round((Date.now() - startedAt) / 1000);
+      Array.prototype.forEach.call(cols.querySelectorAll(".pending"), function (p) {
+        p.textContent = "Waiting for this model... " + secs + " s. Slow models can take a few minutes.";
+      });
+    }, 1000);
+
+    var settled = {};
+    var finished = 0;
+
+    function finish() {
+      finished++;
+      if (finished < names.length) return;
+      clearInterval(waiting);
+      addFeedbackForm(block, names.map(function (m, i) {
+        return { model: m, letter: letterFor(i), result: settled[m] };
+      }), id, text, "live");
+      var tag = document.createElement("p");
+      tag.className = "saved-note";
+      tag.textContent = "Live answers. Not saved: they disappear when you reload the page.";
+      block.appendChild(tag);
+      setBusy(false, "");
+    }
+
+    names.forEach(function (m, i) {
+      fetch("/api/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: text, models: names })
+        body: JSON.stringify({ question: text, models: [m] })
       }).then(function (r) {
         return r.json().then(function (data) {
           if (!r.ok) throw new Error(data && data.error ? data.error : "The server returned an error.");
-          return data;
+          return (data.results || [])[0];
         });
-      }).then(function (data) {
-        cols.remove();
-        fillColumns(block, names, function (m) {
-          return (data.results || []).filter(function (x) { return x.model === m; })[0];
-        }, id);
-        var tag = document.createElement("p");
-        tag.className = "saved-note";
-        tag.textContent = "Live answers. Not saved: they disappear when you reload the page.";
-        block.appendChild(tag);
+      }).catch(function (err) {
+        return { model: m, answer: null, finishReason: null, truncated: false, latencyMs: Date.now() - startedAt,
+                 error: err && err.message ? err.message : "unknown error" };
+      }).then(function (result) {
+        result = result || { model: m, answer: null, error: "no answer came back", latencyMs: Date.now() - startedAt };
+        result.questionId = id;
+        settled[m] = result;
+        var fresh = card(result, m, letterFor(i));
+        slots[i].replaceWith(fresh);
+        slots[i] = fresh;
+        finish();
       });
-    }).catch(function (err) {
-      var e = document.createElement("div");
-      e.className = "error";
-      e.textContent = "Could not get answers: " + (err && err.message ? err.message : "unknown error");
-      block.innerHTML = "";
-      block.appendChild(e);
-    }).then(function () {
-      setBusy(false, "");
-      scrollToLatestQuestion();
     });
   }
 
   function setBusy(on, message) {
     asking = on;
-    sendBtn.disabled = on || !onServer;
+    topicSelect.disabled = on;
+    sendBtn.disabled = on || !canAsk();
     status.textContent = message || "";
   }
 
@@ -566,7 +820,7 @@
 
   function submit() {
     var text = input.value.trim();
-    if (!text || asking || !onServer) return;
+    if (!text || asking || !canAsk()) return;
     input.value = "";
     askLive(text);
   }
@@ -583,12 +837,45 @@
     }
   });
 
-  if (!onServer) {
-    sendBtn.disabled = true;
-    input.disabled = true;
-    input.placeholder = "Typing questions needs the server";
-    status.textContent = "To ask your own questions, run npm.cmd run web and open http://localhost:3000. Saved examples still work here.";
+  // ---------- topics ----------
+  // Pick a topic first. Typing is switched on once a topic is chosen.
+
+  var topics = [];
+  var currentTopic = null;
+
+  (function loadTopics() {
+    var given = Array.isArray(window.TOPICS) ? window.TOPICS : [];
+    topics = given.filter(function (t) { return t && t.id && t.name; });
+    if (topics.length === 0) {
+      topics = [{ id: "all", name: "All questions", questionIds: questions.map(function (q) { return q.id; }) }];
+    }
+  })();
+
+  function topicQuestions(t) {
+    var ids = Array.isArray(t.questionIds) ? t.questionIds : [];
+    return ids.map(function (id) {
+      return questions.filter(function (q) { return q.id === id; })[0];
+    }).filter(Boolean);
   }
+
+  function canAsk() {
+    return onServer && !!currentTopic;
+  }
+
+  function updateComposer() {
+    var ok = canAsk();
+    input.disabled = !ok;
+    sendBtn.disabled = !ok || asking;
+    input.placeholder = !onServer ? "Typing questions needs the server"
+      : !currentTopic ? "Choose a topic first" : "Type your question...";
+    if (asking) return;
+    status.textContent = !onServer
+      ? "To ask your own questions, run npm.cmd run web and open http://localhost:3000. Saved examples still work here."
+      : (!currentTopic ? "Choose a topic on the left to start." : "");
+  }
+
+  topicSelect.innerHTML = '<option value="">Choose a topic...</option>' +
+    topics.map(function (t) { return '<option value="' + esc(t.id) + '">' + esc(t.name) + "</option>"; }).join("");
 
   // ---------- example list ----------
 
@@ -624,36 +911,69 @@
     thread.innerHTML = "";
     var w = document.createElement("div");
     w.className = "welcome";
-    w.innerHTML = "<h2>Ask a health question</h2>" +
-      "<p>Type a question below. Each model answers separately and you see the answers side by side. " +
-      "You can also pick one of the most common forum questions on the left.</p>";
+    if (currentTopic) {
+      w.innerHTML = "<h2>" + esc(currentTopic.name) + "</h2>" +
+        "<p>Type a question below. Each model answers separately and you see the answers side by side. " +
+        "You can also pick one of the common forum questions on the left.</p>";
+    } else {
+      w.innerHTML = "<h2>Choose a topic</h2>" +
+        "<p>Pick a topic on the left. Then you can ask your own question or open one of its common questions.</p>";
+    }
     thread.appendChild(w);
     markCurrent("chat");
     history.replaceState(null, "", "#chat");
     window.scrollTo(0, 0);
-    input.focus();
+    if (!input.disabled) input.focus();
   }
 
-  addNavButton("chat", "Chat", "Ask your own question", openChat).className = "featured-link";
+  function renderNav() {
+    list.innerHTML = "";
+    if (!currentTopic) {
+      var hint = document.createElement("li");
+      hint.className = "empty";
+      hint.textContent = "Choose a topic to see its questions.";
+      list.appendChild(hint);
+      return;
+    }
+    addNavButton("chat", "Chat", "Ask your own question", openChat).className = "featured-link";
+    var qs = topicQuestions(currentTopic);
+    qs.forEach(function (q) {
+      addNavButton(q.id, q.id.toUpperCase(), q.text, function () { openExample(q.id); });
+    });
+    if (qs.length === 0) {
+      var none = document.createElement("li");
+      none.className = "empty";
+      none.textContent = "No saved questions in this topic yet. You can still type your own.";
+      list.appendChild(none);
+    }
+  }
 
-  questions.forEach(function (q) {
-    addNavButton(q.id, q.id.toUpperCase(), q.text, function () { openExample(q.id); });
+  function setTopic(t) {
+    currentTopic = t;
+    topicSelect.value = t ? t.id : "";
+    renderNav();
+    updateComposer();
+  }
+
+  topicSelect.addEventListener("change", function () {
+    if (asking) return;
+    var t = topics.filter(function (x) { return x.id === topicSelect.value; })[0] || null;
+    setTopic(t);
+    openChat();
   });
-
-  if (questions.length === 0) {
-    var none = document.createElement("li");
-    none.className = "empty";
-    none.textContent = "No saved examples. Run npm.cmd start to create them.";
-    list.appendChild(none);
-  }
 
   var startId = location.hash.replace("#", "");
   renderPicker();
   loadServerModels();
-  if (startId && questions.some(function (q) { return q.id === startId; })) {
+  var startTopic = topics.filter(function (t) {
+    return topicQuestions(t).some(function (q) { return q.id === startId; });
+  })[0];
+  if (startTopic) {
+    setTopic(startTopic);
     view = { kind: "example", id: startId };
     showExample(startId);
   } else {
+    setTopic(null);
     openChat();
   }
 })();

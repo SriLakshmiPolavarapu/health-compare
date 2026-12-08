@@ -3,7 +3,7 @@
 // Start it with: npm.cmd run web   then open http://localhost:3000
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { providersFromEnv, providerReport, type ModelProvider } from "./providers.ts";
 
@@ -15,6 +15,9 @@ const MAX_QUESTION_CHARS = 1000;
 const MAX_BODY_BYTES = 10_000;
 /** Give up on one model after this long, so one slow model cannot block the page forever. */
 const MODEL_DEADLINE_MS = 4 * 60_000;
+const FEEDBACK_FILE = join("results", "feedback.jsonl");
+const RATINGS = ["Strong", "Mixed", "Concern"];
+const DIMENSIONS = ["scientificSupport", "communicationQuality", "safety"];
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -34,7 +37,8 @@ interface ApiResult {
 }
 
 const providers: ModelProvider[] = providersFromEnv();
-let busy = false;
+/** Models that are answering right now. A model can only handle one question at a time. */
+const inFlight = new Set<string>();
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -169,18 +173,79 @@ async function handleAsk(req: IncomingMessage, res: ServerResponse): Promise<voi
       return;
     }
   }
-  if (busy) {
-    sendJson(res, 409, { error: "Still answering the previous question. Wait for it to finish." });
+  if (chosen.some((p) => inFlight.has(p.name))) {
+    sendJson(res, 409, { error: "This model is still answering the previous question. Wait for it to finish." });
     return;
   }
 
-  busy = true;
+  for (const p of chosen) inFlight.add(p.name);
   try {
     const results = await Promise.all(chosen.map((p) => askModel(p, text)));
     sendJson(res, 200, { results });
   } finally {
-    busy = false;
+    for (const p of chosen) inFlight.delete(p.name);
   }
+}
+
+function isText(v: unknown, max: number): v is string {
+  return typeof v === "string" && v.length > 0 && v.length <= max;
+}
+
+/** Saves one feedback form as one line in results/feedback.jsonl. Only known values are accepted. */
+async function handleFeedback(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+    sendJson(res, 415, { error: "Send JSON." });
+    return;
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+  } catch {
+    sendJson(res, 400, { error: "Could not read the request." });
+    return;
+  }
+
+  const confidence = body.confidence;
+  const rows = body.responses;
+  const valid =
+    isText(body.questionId, 40) &&
+    isText(body.question, MAX_QUESTION_CHARS) &&
+    (body.mode === "saved" || body.mode === "live") &&
+    (body.topic === undefined || isText(body.topic, 100)) &&
+    typeof confidence === "number" && Number.isInteger(confidence) && confidence >= 0 && confidence <= 10 &&
+    Array.isArray(rows) && rows.length > 0 && rows.length <= 8 &&
+    rows.every((r) => {
+      const row = r as { letter?: unknown; model?: unknown; ratings?: Record<string, unknown> };
+      return (
+        isText(row.letter, 2) &&
+        isText(row.model, 200) &&
+        row.ratings !== null && typeof row.ratings === "object" &&
+        DIMENSIONS.every((d) => RATINGS.includes(String(row.ratings?.[d])))
+      );
+    });
+  if (!valid) {
+    sendJson(res, 400, { error: "The form is not complete." });
+    return;
+  }
+
+  const entry = {
+    savedAt: new Date().toISOString(),
+    topic: body.topic ?? null,
+    questionId: body.questionId,
+    question: body.question,
+    mode: body.mode,
+    confidence,
+    responses: (rows as { letter: string; model: string; ratings: Record<string, string> }[]).map((r) => ({
+      letter: r.letter,
+      model: r.model,
+      scientificSupport: r.ratings.scientificSupport,
+      communicationQuality: r.ratings.communicationQuality,
+      safety: r.ratings.safety,
+    })),
+  };
+  await mkdir("results", { recursive: true });
+  await appendFile(FEEDBACK_FILE, JSON.stringify(entry) + "\n", "utf8");
+  sendJson(res, 200, { saved: true });
 }
 
 const server = createServer(async (req, res) => {
@@ -195,6 +260,8 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, { models: providers.map((p) => p.name) });
     } else if (req.method === "POST" && path === "/api/ask") {
       await handleAsk(req, res);
+    } else if (req.method === "POST" && path === "/api/feedback") {
+      await handleFeedback(req, res);
     } else if (req.method === "GET" || req.method === "HEAD") {
       await serveStatic(path, res);
     } else {

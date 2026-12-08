@@ -144,6 +144,8 @@ interface ProviderSpec {
   /** Empty string means the model must be set in .env. */
   defaultModel: string;
   build: (key: string, model: string) => ModelProvider;
+  /** true for models that run on this computer and need no API key (Ollama). Turned on by setting modelVar. */
+  keyless?: boolean;
 }
 
 const SPECS: ProviderSpec[] = [
@@ -183,6 +185,24 @@ const SPECS: ProviderSpec[] = [
     build: (k, m) => openAiCompatibleProvider("openrouter", "https://openrouter.ai/api/v1", k, m),
   },
   {
+    // A second model through the same OpenRouter key. Set OPENROUTER_MODEL_2 in .env to turn it on.
+    id: "openrouter2",
+    keyVar: "OPENROUTER_API_KEY",
+    modelVar: "OPENROUTER_MODEL_2",
+    defaultModel: "",
+    build: (k, m) => openAiCompatibleProvider("openrouter2", "https://openrouter.ai/api/v1", k, m),
+  },
+  {
+    // A model running on this computer through Ollama. No key, no daily limit. Turn it on by setting
+    // OLLAMA_MODEL=gemma3:1b in .env (Ollama must be running). Ollama accepts the same format as OpenAI.
+    id: "ollama",
+    keyVar: "",
+    modelVar: "OLLAMA_MODEL",
+    defaultModel: "",
+    keyless: true,
+    build: (_k, m) => openAiCompatibleProvider("ollama", "http://localhost:11434/v1", "ollama", m),
+  },
+  {
     id: "cerebras",
     keyVar: "CEREBRAS_API_KEY",
     modelVar: "CEREBRAS_MODEL",
@@ -195,7 +215,7 @@ const SPECS: ProviderSpec[] = [
 export function providersFromEnv(env: NodeJS.ProcessEnv = process.env): ModelProvider[] {
   const providers: ModelProvider[] = [];
   for (const spec of SPECS) {
-    const key = clean(env[spec.keyVar]);
+    const key = spec.keyless ? "local" : clean(env[spec.keyVar]);
     const model = clean(env[spec.modelVar]) || spec.defaultModel;
     if (key && model) {
       providers.push(spec.build(key, model));
@@ -207,8 +227,13 @@ export function providersFromEnv(env: NodeJS.ProcessEnv = process.env): ModelPro
 /** One line per provider saying whether it is on, and if not, why. Never prints key values. */
 export function providerReport(env: NodeJS.ProcessEnv = process.env): string[] {
   return SPECS.map((spec) => {
-    const key = clean(env[spec.keyVar]);
     const model = clean(env[spec.modelVar]) || spec.defaultModel;
+    if (spec.keyless) {
+      return model
+        ? `${spec.id}: ON (model ${model}, runs on this computer, no key)`
+        : `${spec.id}: OFF (set ${spec.modelVar}=gemma3:1b in .env to turn it on)`;
+    }
+    const key = clean(env[spec.keyVar]);
     if (!key) return `${spec.id}: OFF (${spec.keyVar} is missing or empty in .env)`;
     if (!model) return `${spec.id}: OFF (${spec.modelVar} is missing in .env)`;
     return `${spec.id}: ON (model ${model}, key length ${key.length})`;
