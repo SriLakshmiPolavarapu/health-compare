@@ -300,32 +300,59 @@
     return null;
   }
 
+  // Reading target: 5th grade or below (from the professor's notes: 3rd to 5th grade).
+  var TARGET_GRADE = 5;
+  var TARGET_EASE = 90;   // on the Flesch Reading Ease scale, 90 to 100 is about 5th-grade level
+
+  function gradeStatus(value) {
+    if (value <= TARGET_GRADE) return { ok: true, text: "\u2713 At or below 5th grade" };
+    return { ok: false, text: "\u25B2 " + (value - TARGET_GRADE).toFixed(1) + " grades above 5th grade" };
+  }
+
+  function easeStatus(value) {
+    if (value >= TARGET_EASE) return { ok: true, text: "\u2713 At or above 90 (5th grade)" };
+    return { ok: false, text: "\u25B2 " + (TARGET_EASE - value).toFixed(1) + " points below 90 (5th grade)" };
+  }
+
+  function metricRow(row) {
+    var dir = row.dir === "down" ? '<span class="m-dir" title="Lower is better">\u2193 lower is better</span>'
+      : row.dir === "up" ? '<span class="m-dir" title="Higher is better">\u2191 higher is better</span>' : "";
+    var status = row.status
+      ? '<div class="m-target ' + (row.status.ok ? "met" : "miss") + '">' + esc(row.status.text) + "</div>" : "";
+    return '<div class="m-row"><div class="m-name"><span class="m-label">' + esc(row.label) + "</span>" +
+      (row.tech ? '<span class="m-tech">' + esc(row.tech) + "</span>" : "") +
+      '</div><div class="m-val"><strong>' + esc(row.value) + "</strong>" + dir + "</div>" + status + "</div>";
+  }
+
   function metricsBox(questionId, modelName) {
     var m = metricsFor(questionId, modelName);
     if (!m || !m.readability) return null;
     var r = m.readability;
-    var rows = [
-      ["Flesch Reading Ease", r.flesch_reading_ease, "higher is easier to read"],
-      ["Flesch-Kincaid Grade Level", r.flesch_kincaid_grade, "US school grade"],
-      ["SMOG Index", r.smog_index, "US school grade"],
-      ["Sentence count", r.sentence_count, ""],
-      ["Mean sentence length", r.mean_sentence_length, "words"],
-      ["Complex words", r.percent_complex_words + "%", "3 or more syllables"]
+
+    var reading = [
+      { label: "Reading grade", tech: "Flesch-Kincaid", value: r.flesch_kincaid_grade.toFixed(1), dir: "down", status: gradeStatus(r.flesch_kincaid_grade) },
+      { label: "Ease of reading", tech: "Flesch Reading Ease", value: r.flesch_reading_ease.toFixed(1), dir: "up", status: easeStatus(r.flesch_reading_ease) },
+      { label: "Reading grade (second measure)", tech: "SMOG", value: r.smog_index.toFixed(1), dir: "down", status: gradeStatus(r.smog_index) },
+      { label: "Words per sentence", tech: "mean sentence length", value: r.mean_sentence_length.toFixed(1), dir: "down" },
+      { label: "Hard words", tech: "words with 3+ syllables", value: r.percent_complex_words.toFixed(1) + "%", dir: "down" },
+      { label: "Number of sentences", value: r.sentence_count },
+      { label: "Length", tech: "words", value: r.word_count }
     ];
-    if (m.relevance && typeof m.relevance.score === "number") {
-      rows.push(["Relevance to question", m.relevance.score.toFixed(2), "0 to 1, how close the answer is to what was asked"]);
-    }
+    var meaning = [];
     if (m.coherence && typeof m.coherence.score === "number") {
-      rows.push(["Coherence", m.coherence.score.toFixed(2), "0 to 1, how closely neighbouring sentences connect"]);
+      meaning.push({ label: "Flow", tech: "coherence, 0 to 1", value: m.coherence.score.toFixed(2), dir: "up" });
     }
+    if (m.relevance && typeof m.relevance.score === "number") {
+      meaning.push({ label: "On topic", tech: "relevance to question, 0 to 1", value: m.relevance.score.toFixed(2), dir: "up" });
+    }
+
     var el = document.createElement("details");
     el.className = "metrics";
-    var html = "<summary>Readability, coherence and relevance numbers</summary><dl>";
-    rows.forEach(function (row) {
-      html += "<div><dt>" + esc(row[0]) + "</dt><dd>" + esc(row[1]) +
-        (row[2] ? ' <span class="hint">' + esc(row[2]) + "</span>" : "") + "</dd></div>";
-    });
-    html += "</dl><p class=\"hint\">Readability: textstat. Coherence and relevance: Sentence Transformers. Both after removing formatting such as bullets and bold text.</p>";
+    var html = "<summary>Readability, flow and relevance numbers</summary>" +
+      '<p class="hint">Arrows show which direction is better. Reading target: 5th grade or below.</p>' +
+      "<h4>Reading level</h4>" + reading.map(metricRow).join("");
+    if (meaning.length) html += "<h4>Flow and relevance</h4>" + meaning.map(metricRow).join("");
+    html += '<p class="hint">Readability: textstat. Flow and relevance: Sentence Transformers. All after removing formatting such as bullets and bold text. These numbers do not show whether an answer is correct or safe.</p>';
     el.innerHTML = html;
     return el;
   }
