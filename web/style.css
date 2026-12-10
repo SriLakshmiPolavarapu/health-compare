@@ -224,3 +224,17 @@ nav li.empty { color: var(--muted); font-size: 0.85rem; padding: 4px 8px; }
 .m-target { grid-column: 1 / -1; font-size: 0.78rem; border-radius: 6px; padding: 2px 8px; width: fit-content; }
 .m-target.met { background: var(--ok-bg); color: var(--ok-text); }
 .m-target.miss { background: var(--warn-bg); color: var(--warn-text); }
+
+/* ---------- model comparison summary ---------- */
+.summary { margin: 8px 0 24px; min-width: 0; }
+.summary h2 { margin: 0 0 4px; font-size: 1.2rem; }
+.summary-note { color: var(--muted); font-size: 0.85rem; margin: 4px 0 10px; }
+.summary-note p { margin: 4px 0; }
+.summary-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.summary-table th, .summary-table td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: right; vertical-align: top; font-variant-numeric: tabular-nums; }
+.summary-table thead th { background: var(--accent-soft); vertical-align: bottom; }
+.summary-table th:first-child, .summary-table td:first-child { text-align: left; }
+.summary-table thead th .m-dir { display: block; font-weight: 400; }
+.summary-table th .m-tech { display: block; font-weight: 400; overflow-wrap: anywhere; }
+.summary-table td.best { background: var(--ok-bg); color: var(--ok-text); font-weight: 600; }
+.summary-table td.na { color: var(--muted); }
