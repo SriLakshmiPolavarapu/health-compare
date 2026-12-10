@@ -953,6 +953,109 @@
     if (!input.disabled) input.focus();
   }
 
+  // ---------- model comparison summary ----------
+  // One row per model: the average of each score over the saved answers in the chosen topic.
+
+  var SUMMARY_COLUMNS = [
+    { key: "grade", label: "Reading grade", dir: "down", get: function (m) { return m.readability && m.readability.flesch_kincaid_grade; } },
+    { key: "ease", label: "Ease of reading", dir: "up", get: function (m) { return m.readability && m.readability.flesch_reading_ease; } },
+    { key: "wps", label: "Words per sentence", dir: "down", get: function (m) { return m.readability && m.readability.mean_sentence_length; } },
+    { key: "hard", label: "Hard words %", dir: "down", get: function (m) { return m.readability && m.readability.percent_complex_words; } },
+    { key: "flow", label: "Flow", dir: "up", get: function (m) { return m.coherence && m.coherence.score; } },
+    { key: "topic", label: "On topic", dir: "up", get: function (m) { return m.relevance && m.relevance.score; } }
+  ];
+
+  function averageFor(entries, col) {
+    var nums = entries.map(col.get).filter(function (v) { return typeof v === "number"; });
+    if (nums.length === 0) return null;
+    return nums.reduce(function (s, v) { return s + v; }, 0) / nums.length;
+  }
+
+  function showCompare() {
+    view = { kind: "compare", id: "" };
+    liveAsked = false;
+    thread.innerHTML = "";
+    markCurrent("compare");
+    history.replaceState(null, "", "#compare");
+
+    var box = document.createElement("section");
+    box.className = "summary";
+    var h = document.createElement("h2");
+    h.textContent = "Compare models";
+    box.appendChild(h);
+    var sub = document.createElement("p");
+    sub.className = "summary-note";
+    sub.textContent = "Average scores for the saved answers in " + (currentTopic ? currentTopic.name : "this topic") + ".";
+    box.appendChild(sub);
+
+    var ids = currentTopic ? topicQuestions(currentTopic).map(function (q) { return q.id; }) : [];
+    var all = Array.isArray(window.METRICS) ? window.METRICS : [];
+    var byModel = {};
+    var order = [];
+    all.forEach(function (m) {
+      if (ids.indexOf(m.questionId) === -1) return;
+      if (!byModel[m.model]) { byModel[m.model] = []; order.push(m.model); }
+      byModel[m.model].push(m);
+    });
+
+    if (order.length === 0) {
+      var none = document.createElement("p");
+      none.className = "empty";
+      none.textContent = "No scores yet for this topic. Run python metrics.py, then refresh.";
+      box.appendChild(none);
+      thread.appendChild(box);
+      window.scrollTo(0, 0);
+      return;
+    }
+
+    // Average per model and column, then find the best value in each column.
+    var rows = order.map(function (name) {
+      return { name: name, n: byModel[name].length, avg: SUMMARY_COLUMNS.map(function (c) { return averageFor(byModel[name], c); }) };
+    });
+    var best = SUMMARY_COLUMNS.map(function (c, i) {
+      var vals = rows.map(function (r) { return r.avg[i]; }).filter(function (v) { return v !== null; });
+      if (vals.length < 2) return null;
+      return c.dir === "down" ? Math.min.apply(null, vals) : Math.max.apply(null, vals);
+    });
+
+    var html = '<div class="table-wrap"><table class="summary-table"><thead><tr><th>Model</th>';
+    SUMMARY_COLUMNS.forEach(function (c) {
+      html += "<th>" + esc(c.label) + '<span class="m-dir">' + (c.dir === "down" ? "\u2193 lower is better" : "\u2191 higher is better") + "</span></th>";
+    });
+    html += "<th>Answers counted</th></tr></thead><tbody>";
+    rows.forEach(function (r) {
+      var label = modelLabel(r.name);
+      html += '<tr><th scope="row">' + esc(label.provider) + '<span class="m-tech">' + esc(label.model) + "</span></th>";
+      r.avg.forEach(function (v, i) {
+        if (v === null) { html += '<td class="na">n/a</td>'; return; }
+        var isBest = best[i] !== null && Math.abs(v - best[i]) < 1e-9;
+        var text = SUMMARY_COLUMNS[i].key === "flow" || SUMMARY_COLUMNS[i].key === "topic" ? v.toFixed(2) : v.toFixed(1);
+        html += '<td class="' + (isBest ? "best" : "") + '">' + esc(text) + (isBest ? ' <span class="best-mark" title="Best in this column">\u2713</span>' : "") + "</td>";
+      });
+      html += "<td>" + r.n + "</td></tr>";
+    });
+    html += "</tbody></table></div>";
+    box.insertAdjacentHTML("beforeend", html);
+
+    var counts = rows.map(function (r) { return r.n; });
+    var uneven = Math.min.apply(null, counts) !== Math.max.apply(null, counts);
+    var notes = document.createElement("div");
+    notes.className = "summary-note";
+    notes.innerHTML =
+      "<p>\u2713 marks the best value in each column. It is not a verdict: these scores show how readable and connected the answers are, not whether they are correct or safe.</p>" +
+      "<p>Reading target: 5th grade or below (Reading grade), or 90 or above (Ease of reading).</p>" +
+      (uneven ? "<p><strong>Models answered different numbers of questions.</strong> Averages use different questions, so compare with care.</p>" : "");
+    box.appendChild(notes);
+
+    thread.appendChild(box);
+    window.scrollTo(0, 0);
+  }
+
+  function openCompare() {
+    if (asking) return;
+    showCompare();
+  }
+
   function renderNav() {
     list.innerHTML = "";
     if (!currentTopic) {
@@ -963,6 +1066,7 @@
       return;
     }
     addNavButton("chat", "Chat", "Ask your own question", openChat).className = "featured-link";
+    addNavButton("compare", "Summary", "Compare models", openCompare).className = "featured-link";
     var qs = topicQuestions(currentTopic);
     qs.forEach(function (q) {
       addNavButton(q.id, q.id.toUpperCase(), q.text, function () { openExample(q.id); });
